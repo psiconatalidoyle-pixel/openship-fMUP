@@ -1,0 +1,172 @@
+"use client";
+
+import React, { useState } from "react";
+import { useRouter } from "next/navigation";
+import { ArrowRight, GitBranch, Globe, Server, FolderOpen, Cloud, HardDrive } from "lucide-react";
+import { type Project } from "@/constants/mock";
+import { getFrameworkConfig } from "@/components/import-project/Frameworks";
+import { getProjectStatus, PROJECT_STATUS_META, projectStatusLabel } from "@/utils/project-status";
+import { usePlatform } from "@/context/PlatformContext";
+import { useI18n, interpolate } from "@/components/i18n-provider";
+import type { Dictionary } from "@/i18n";
+
+/* ── Helpers ──────────────────────────────────────────────────────── */
+
+function timeAgo(dateStr: string, t: Dictionary): string {
+  const diff = Date.now() - new Date(dateStr).getTime();
+  const mins = Math.floor(diff / 60_000);
+  if (mins < 1) return t.projects.time.justNow;
+  if (mins < 60) return interpolate(t.projects.time.minutesAgo, { count: String(mins) });
+  const hrs = Math.floor(mins / 60);
+  if (hrs < 24) return interpolate(t.projects.time.hoursAgo, { count: String(hrs) });
+  const days = Math.floor(hrs / 24);
+  if (days < 30) return interpolate(t.projects.time.daysAgo, { count: String(days) });
+  return interpolate(t.projects.time.monthsAgo, { count: String(Math.floor(days / 30)) });
+}
+
+function getHostingLabel(
+  deployTarget: string | null | undefined,
+  serverName: string | null | undefined,
+  t: Dictionary,
+): { icon: React.ReactNode; label: string } | null {
+  if (!deployTarget) return null;
+  if (deployTarget === "cloud")
+    return { icon: <Cloud className="size-3.5" />, label: t.projects.hosting.cloud };
+  if (deployTarget === "server")
+    return { icon: <Server className="size-3.5" />, label: serverName || t.projects.hosting.server };
+  if (deployTarget === "local")
+    return { icon: <HardDrive className="size-3.5" />, label: t.projects.hosting.local };
+  return null;
+}
+
+/* ── Component ────────────────────────────────────────────────────── */
+
+interface Props {
+  project: Project;
+}
+
+const ProjectCard: React.FC<Props> = ({ project }) => {
+  const router = useRouter();
+  const { t } = useI18n();
+  const { baseDomain } = usePlatform();
+  const status = getProjectStatus(project);
+  const statusMeta = PROJECT_STATUS_META[status];
+  const fw = getFrameworkConfig(project.framework);
+  const [faviconError, setFaviconError] = useState(false);
+
+  const isLocal = !!project.localPath;
+  const hasRepo = !!(project.gitOwner && project.gitRepo);
+  const repoSlug = hasRepo ? `${project.gitOwner}/${project.gitRepo}` : null;
+  const domain =
+    (project as any).primaryDomain || (project.slug ? `${project.slug}.${baseDomain}` : null);
+  const hasMultipleServices =
+    project.hasMultipleServices === true || Number(project.serviceCount ?? 0) > 1;
+
+  const hosting = getHostingLabel(project.deployTarget, project.serverName, t);
+  const hasFavicon = !!project.favicon && !faviconError;
+  const clickTarget = `/projects/${project.id}`;
+
+  return (
+    <div
+      onClick={() => router.push(clickTarget)}
+      className="flex items-center gap-4 px-5 py-3.5 hover:bg-muted/40 transition-colors cursor-pointer group"
+    >
+      {/* Project icon - favicon with stack fallback */}
+      <div className="w-10 h-10 rounded-xl bg-muted/60 flex items-center justify-center shrink-0 group-hover:bg-muted transition-colors overflow-hidden">
+        {hasFavicon ? (
+          <img
+            src={project.favicon!}
+            alt=""
+            className="w-6 h-6 object-contain"
+            onError={() => setFaviconError(true)}
+          />
+        ) : (
+          fw.icon("hsl(var(--foreground))")
+        )}
+      </div>
+
+      {/* Name + domain */}
+      <div className="min-w-0 flex-shrink-0 w-44 lg:w-56 text-start">
+        <div className="flex items-center gap-1.5">
+          <p className="text-sm font-medium text-foreground truncate">{project.name}</p>
+          {project.activeVersion != null && (
+            <span
+              className="shrink-0 rounded-md bg-muted/60 px-1.5 py-0.5 font-mono text-[10px] font-medium text-muted-foreground"
+              title={interpolate(t.projects.card.liveVersion, { version: String(project.activeVersion) })}
+            >
+              v{project.activeVersion}
+            </span>
+          )}
+        </div>
+        {domain && <p className="text-xs text-muted-foreground truncate mt-0.5">{domain}</p>}
+      </div>
+
+      {/* Meta badges */}
+      <div className="flex-1 min-w-0 flex items-center gap-3 overflow-hidden">
+        {/* Stack */}
+        <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-muted/60 text-xs text-muted-foreground shrink-0">
+          {fw.name}
+        </span>
+
+        {/* Hosting target */}
+        {hosting && (
+          <span className="hidden sm:inline-flex items-center gap-1.5 text-xs text-muted-foreground shrink-0">
+            {hosting.icon}
+            <span className="truncate max-w-[120px]">{hosting.label}</span>
+          </span>
+        )}
+
+        {/* Source */}
+        {isLocal ? (
+          <span className="hidden md:inline-flex items-center gap-1.5 text-xs text-muted-foreground shrink-0">
+            <FolderOpen className="size-3.5" />
+            <span className="truncate max-w-[140px]">{t.projects.card.sourceLocal}</span>
+          </span>
+        ) : repoSlug ? (
+          <span className="hidden md:inline-flex items-center gap-1.5 text-xs text-muted-foreground shrink-0">
+            <GitBranch className="size-3.5" />
+            <span className="truncate max-w-[140px]">{project.gitRepo}</span>
+          </span>
+        ) : null}
+
+        {/* Build target */}
+        {hasMultipleServices ? (
+          <span className="hidden lg:inline-flex items-center gap-1.5 text-xs text-muted-foreground shrink-0">
+            <Server className="size-3.5" />
+            {t.projects.card.services}
+          </span>
+        ) : project.hasServer === false ? (
+          <span className="hidden lg:inline-flex items-center gap-1.5 text-xs text-muted-foreground shrink-0">
+            <Globe className="size-3.5" />
+            {t.projects.card.static}
+          </span>
+        ) : project.productionMode === "standalone" ? (
+          <span className="hidden lg:inline-flex items-center gap-1.5 text-xs text-muted-foreground shrink-0">
+            <Server className="size-3.5" />
+            {t.projects.card.standalone}
+          </span>
+        ) : null}
+      </div>
+
+      {/* Right side */}
+      <div className="flex items-center gap-3 shrink-0">
+        {/* Time */}
+        <span className="hidden lg:block text-xs text-muted-foreground">
+          {timeAgo(project.updatedAt || project.createdAt, t)}
+        </span>
+
+        {/* Status pill */}
+        <span
+          className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10px] font-medium ${statusMeta.badge}`}
+        >
+          <span className={`w-1.5 h-1.5 rounded-full ${statusMeta.dot}`} />
+          {projectStatusLabel(status, t)}
+        </span>
+
+        <ArrowRight className="size-4 text-muted-foreground/40 group-hover:text-muted-foreground transition-colors rtl:rotate-180" />
+      </div>
+    </div>
+  );
+};
+
+export default ProjectCard;

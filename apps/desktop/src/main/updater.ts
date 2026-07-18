@@ -1,0 +1,263 @@
+/**
+ * In-app updater for the packaged desktop app.
+ *
+ * Cycle: checkForUpdate() (GitHub latest release vs app.getVersion()) →
+ * downloadUpdate() (streams the platform installer with progress) →
+ * installUpdate() (seamless self-replace + relaunch).
+ *
+ * No code signing needed: we download the installer and swap the app
+ * ourselves (not Squirrel.Mac, which requires signing). A detached script
+ * does the swap because a running app can't overwrite its own bundle.
+ */
+
+import { app, net, shell } from "electron";
+import { resolveDesktopUpdate, type GithubReleasePayload } from "@repo/core";
+import { spawn, spawnSync } from "node:child_process";
+import {
+  chmodSync,
+  createWriteStream,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { dirname, join, resolve } from "node:path";
+
+const RELEASES_API = "https://api.github.com/repos/oblien/openship/releases/latest";
+
+export interface UpdateAsset {
+  name: string;
+  url: string;
+  size: number;
+}
+export interface UpdateInfo {
+  available: true;
+  version: string;
+  notes: string;
+  asset: UpdateAsset;
+}
+export type UpdateCheck = UpdateInfo | { available: false };
+
+/**
+ * Ask GitHub for the latest release; return update info if it's newer than
+ * the running version and has an installer for this platform. Never throws —
+ * a failed check (offline, rate-limited) resolves to "no update". The asset
+ * selection + version gate live in @repo/core (`resolveDesktopUpdate`) so they
+ * are unit-tested against synthetic release payloads — that is the single
+ * source of truth for which asset each platform pulls.
+ */
+export async function checkForUpdate(): Promise<UpdateCheck> {
+  try {
+    const res = await net.fetch(RELEASES_API, {
+      headers: {
+        Accept: "application/vnd.github+json",
+        "User-Agent": "Openship-Desktop",
+      },
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!res.ok) return { available: false };
+    const data = (await res.json()) as GithubReleasePayload;
+    return resolveDesktopUpdate({
+      releasePayload: data,
+      platform: process.platform,
+      arch: process.arch,
+      currentVersion: app.getVersion(),
+    });
+  } catch {
+    return { available: false };
+  }
+}
+
+/** Download the asset to a temp file, reporting 0..1 progress. Returns the path. */
+export async function downloadUpdate(
+  asset: UpdateAsset,
+  onProgress: (fraction: number) => void,
+): Promise<string> {
+  const dir = join(app.getPath("temp"), "openship-update");
+  mkdirSync(dir, { recursive: true });
+  const dest = join(dir, asset.name);
+
+  const res = await net.fetch(asset.url, {
+    headers: { "User-Agent": "Openship-Desktop" },
+  });
+  if (!res.ok || !res.body) {
+    throw new Error(`Download failed: HTTP ${res.status}`);
+  }
+
+  const total = Number(res.headers.get("content-length")) || asset.size || 0;
+  const file = createWriteStream(dest);
+  const reader = res.body.getReader();
+  let received = 0;
+
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!file.write(Buffer.from(value))) {
+        await new Promise<void>((r) => file.once("drain", r));
+      }
+      received += value.length;
+      if (total > 0) onProgress(Math.min(1, received / total));
+    }
+  } finally {
+    file.end();
+  }
+  await new Promise<void>((r, j) => {
+    file.on("finish", () => r());
+    file.on("error", j);
+  });
+  return dest;
+}
+
+/**
+ * Apply the downloaded installer and relaunch on the new version. Quits the
+ * app as its last step (the swap must happen while we're NOT running).
+ */
+export function installUpdate(file: string): void {
+  try {
+    if (process.platform === "darwin") return installMac(file);
+    if (process.platform === "win32") return installWindows(file);
+    return installLinux(file);
+  } catch (err) {
+    console.error("[updater] seamless install failed, opening installer:", err);
+    fallbackOpen(file);
+  }
+}
+
+/** Last resort: hand the installer to the OS and quit; user finishes it. */
+function fallbackOpen(file: string): void {
+  void shell.openPath(file);
+  app.quit();
+}
+
+/** Spawn a detached script that waits for us to exit, then runs `body`. */
+function runDetachedAfterExit(scriptBody: string, ext: "sh" | "cmd"): void {
+  const dir = join(app.getPath("temp"), "openship-update");
+  mkdirSync(dir, { recursive: true });
+  const scriptPath = join(dir, `apply-update.${ext}`);
+  writeFileSync(scriptPath, scriptBody, { mode: 0o755 });
+  if (ext === "sh") chmodSync(scriptPath, 0o755);
+  const child =
+    ext === "sh"
+      ? spawn("/bin/bash", [scriptPath], { detached: true, stdio: "ignore" })
+      : spawn("cmd.exe", ["/c", scriptPath], { detached: true, stdio: "ignore" });
+  child.unref();
+  app.quit();
+}
+
+function installMac(dmg: string): void {
+  // The running app bundle: <exe>/../../.. → …/Openship.app
+  const installedApp = resolve(app.getPath("exe"), "..", "..", "..");
+  if (!installedApp.endsWith(".app")) {
+    return fallbackOpen(dmg);
+  }
+
+  const staged = join(app.getPath("temp"), "openship-update", "Openship.app");
+
+  // Mount, copy the new .app out, unmount — all before we quit.
+  const attach = spawnSync(
+    "hdiutil",
+    ["attach", "-nobrowse", "-readonly", "-noverify", dmg],
+    { encoding: "utf8" },
+  );
+  if (attach.status !== 0) return fallbackOpen(dmg);
+  const mount = (attach.stdout.match(/\/Volumes\/[^\n]*/g) ?? []).pop()?.trim();
+  if (!mount) return fallbackOpen(dmg);
+
+  try {
+    const appInDmg = join(mount, "Openship.app");
+    if (!existsSync(appInDmg)) return fallbackOpen(dmg);
+    spawnSync("rm", ["-rf", staged]);
+    const copy = spawnSync("ditto", [appInDmg, staged], { encoding: "utf8" });
+    if (copy.status !== 0) return fallbackOpen(dmg);
+  } finally {
+    spawnSync("hdiutil", ["detach", mount, "-quiet"]);
+  }
+
+  // Wait for us to exit, swap the bundle, relaunch.
+  runDetachedAfterExit(
+    [
+      "#!/bin/bash",
+      `while kill -0 ${process.pid} 2>/dev/null; do sleep 0.4; done`,
+      `rm -rf "${installedApp}"`,
+      `ditto "${staged}" "${installedApp}"`,
+      `open "${installedApp}"`,
+      `rm -rf "${staged}"`,
+      "",
+    ].join("\n"),
+    "sh",
+  );
+}
+
+/** Find the directory under `root` that actually contains `file` (maker-zip
+ *  nests the app under a top-level folder). Checks root, then one level down. */
+function findDirContaining(root: string, file: string): string | null {
+  if (existsSync(join(root, file))) return root;
+  for (const entry of readdirSync(root, { withFileTypes: true })) {
+    if (entry.isDirectory() && existsSync(join(root, entry.name, file))) {
+      return join(root, entry.name);
+    }
+  }
+  return null;
+}
+
+function installWindows(zip: string): void {
+  // The release pipeline ships a plain .zip (forge maker-zip, no Squirrel), so
+  // we self-replace exactly like mac/linux: extract now, then a detached script
+  // waits for us to exit (file locks), mirrors the new build over the install
+  // dir, and relaunches.
+  const installDir = dirname(app.getPath("exe")); // …\Openship-win32-x64\
+  const staging = join(app.getPath("temp"), "openship-update", "win-extract");
+  rmSync(staging, { recursive: true, force: true });
+  mkdirSync(staging, { recursive: true });
+
+  // Expand-Archive ships with Windows PowerShell; extract BEFORE quitting (as
+  // installMac copies the .app out of the dmg first).
+  const unzip = spawnSync(
+    "powershell",
+    [
+      "-NoProfile",
+      "-NonInteractive",
+      "-Command",
+      `Expand-Archive -Force -LiteralPath '${zip}' -DestinationPath '${staging}'`,
+    ],
+    { encoding: "utf8" },
+  );
+  if (unzip.status !== 0) return fallbackOpen(zip);
+
+  const appRoot = findDirContaining(staging, "openship.exe");
+  if (!appRoot) return fallbackOpen(zip);
+
+  // `robocopy /MIR` requires the target not be locked, so it runs only after we
+  // exit. Exit codes 0-7 are success; the detached script is best-effort (mac/
+  // linux scripts likewise don't gate on the copy result).
+  runDetachedAfterExit(
+    [
+      "@echo off",
+      ":wait",
+      `tasklist /FI "PID eq ${process.pid}" | find "${process.pid}" >nul && (timeout /t 1 /nobreak >nul & goto wait)`,
+      `robocopy "${appRoot}" "${installDir}" /MIR /NJH /NJS /NP /NFL /NDL >nul`,
+      `start "" "${join(installDir, "openship.exe")}"`,
+      `rmdir /s /q "${staging}"`,
+      "",
+    ].join("\r\n"),
+    "cmd",
+  );
+}
+
+function installLinux(appImage: string): void {
+  const current = process.env.APPIMAGE;
+  if (!current) return fallbackOpen(appImage);
+  runDetachedAfterExit(
+    [
+      "#!/bin/bash",
+      `while kill -0 ${process.pid} 2>/dev/null; do sleep 0.4; done`,
+      `cp -f "${appImage}" "${current}"`,
+      `chmod +x "${current}"`,
+      `"${current}" &`,
+      "",
+    ].join("\n"),
+    "sh",
+  );
+}

@@ -1,0 +1,160 @@
+import { serve } from "@hono/node-server";
+import { setBackupCredentialSecret } from "@repo/adapters";
+import { app } from "./app";
+import { cloudRuntimeTarget, cloudRuntimeTargetId, env, runtimeTargetId } from "./config/env";
+import { getAuthMode } from "./lib/auth-mode";
+import { getJobRunner } from "./lib/job-runner";
+import { enforceRouteScanAtBoot } from "./lib/route-scanner";
+import { attachTunnelingLifecycle, type TunnelingLifecycle } from "./modules/tunneling";
+
+const port = env.PORT;
+
+// Hand the adapters' backup-credential decrypt the SAME resolved secret the API
+// encrypts with (env applies the BETTER_AUTH_SECRET default; process.env may
+// not). Single source, no process.env mutation — see backup/common/credentials.
+setBackupCredentialSecret(env.BETTER_AUTH_SECRET);
+
+// Refuse to start if any registered route is mis-tagged or any
+// mutation route was mounted on a raw Hono instance (bypassing
+// secureRouter). The scanner exits the process on critical errors.
+enforceRouteScanAtBoot(app);
+
+const server = serve({ fetch: app.fetch, port }, (info) => {
+  console.log(`Openship API running on http://localhost:${info.port}`);
+  // Visible echo of the resolved runtime + cloud target. The full
+  // `[env]` line at module load already prints OPENSHIP_TARGET + the
+  // resolved URLs; this second line confirms the SAME resolution at
+  // serve-time so anyone seeing a wrong URL can immediately tell
+  // whether the process picked the right row.
+  console.log(
+    `  runtime=${runtimeTargetId}  cloud=${cloudRuntimeTargetId} (${cloudRuntimeTarget.dashboard})`,
+  );
+});
+
+// Boot-time WARNING when zero-auth is enabled on a non-desktop
+// deployment. The loopback-only guard in authMiddleware is the actual
+// safety net (zero-auth requests are refused unless they originate
+// from 127.0.0.1/::1) — this banner exists so an operator who flipped
+// the switch and then bound the API to a public interface sees a
+// screaming log line every restart.
+void (async () => {
+  if (env.DEPLOY_MODE === "desktop") return;
+  if ((await getAuthMode()) !== "none") return;
+  console.error("");
+  console.error("!!! ZERO-AUTH ENABLED — anyone reaching this instance can act as admin.");
+  console.error("!!! Loopback-only guard is in authMiddleware.");
+  console.error("");
+})();
+
+// Attach the tunnel agent lifecycle if this instance has been migrated
+// via Path C (teamMode === "tunneled"). Local-API-only by design —
+// CLOUD_MODE returns a no-op handle without touching state. Lives after
+// `serve` so the local HTTP listener is bound before we publish the
+// public URL via the broker.
+let tunneling: TunnelingLifecycle = { stop: () => {}, attached: false };
+void attachTunnelingLifecycle().then((handle) => {
+  tunneling = handle;
+});
+
+// WebSocket support is needed for:
+//   - interactive server terminal (self-hosted only)
+//   - interactive service terminal (cloud + self-hosted — adapter
+//     selects Docker exec or Oblien workspace based on the service's
+//     deployment platform)
+// Either mode uses WS, so we always inject. Cloud-mode pays the
+// @hono/node-ws cost regardless.
+{
+  const { injectWebSocket } = await import("./lib/ws");
+  injectWebSocket(server);
+}
+
+// ─── Graceful shutdown ──────────────────────────────────────────────
+//
+// First time this codebase has a signal handler. Order of operations
+// when SIGTERM / SIGINT arrives (typical kubectl rollout / docker stop
+// / Ctrl-C scenarios):
+//
+//   1. Close BullMQ workers so they stop picking new jobs but FINISH
+//      whatever they're processing right now. Backup runs in flight
+//      get to complete — partial uploads to S3 would otherwise leave
+//      orphaned multipart uploads.
+//   2. Close BullMQ queues + the shared Redis connection.
+//   3. Close the HTTP server so it stops accepting new connections
+//      but lets in-flight ones drain.
+//
+// 30s deadline overall — matches Docker's default SIGKILL timeout.
+let shuttingDown = false;
+async function shutdown(signal: NodeJS.Signals): Promise<void> {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`\n${signal} received — shutting down gracefully...`);
+
+  const deadline = setTimeout(() => {
+    console.warn("Shutdown deadline exceeded — exiting forcibly");
+    process.exit(1);
+  }, 30_000);
+  deadline.unref();
+
+  // Close the tunnel agent BEFORE the HTTP server so in-flight
+  // dashboard requests routed through the broker stop arriving while
+  // the local listener is still up to drain whatever's mid-flight.
+  // No-op on CLOUD_MODE (the attached handle is the frozen no-op).
+  try {
+    tunneling.stop();
+  } catch (err) {
+    console.warn("[shutdown] tunnel close failed:", err);
+  }
+
+  // Close any live SSH port-forward tunnels (desktop-only feature; the
+  // manager is RAM-only, so this Map is empty on SaaS/VPS and the import
+  // is cheap). Dynamic import keeps it off the cloud startup path.
+  try {
+    const { stopAllTunnels } = await import("./lib/ssh-tunnel-manager");
+    await stopAllTunnels();
+  } catch (err) {
+    console.warn("[shutdown] port-forward close failed:", err);
+  }
+
+  try {
+    const runner = await getJobRunner();
+    await runner.shutdown(20_000);
+  } catch (err) {
+    console.warn("[shutdown] job runner close failed:", err);
+  }
+
+  await new Promise<void>((resolve) => {
+    server.close((err) => {
+      if (err) console.warn("[shutdown] server close failed:", err);
+      resolve();
+    });
+  });
+
+  // Close the DB after the HTTP server and jobs (both use it) have drained.
+  // For embedded PGlite this frees the single-instance lock so the next start
+  // opens the data dir cleanly instead of racing a not-yet-released lock.
+  try {
+    const { closeDb } = await import("@repo/db");
+    await closeDb();
+  } catch (err) {
+    console.warn("[shutdown] db close failed:", err);
+  }
+
+  // Last: dispose the pooled SSH connections now that jobs and in-flight HTTP
+  // (both of which use them) have drained. This ends() each ssh2 client and
+  // sends `ssh -O exit` to each system-ssh ControlMaster — the latter is a
+  // daemonized process that would otherwise linger on the remote host past
+  // this process's exit. Bounded internally, so it can't outrun the deadline.
+  try {
+    const { sshManager } = await import("./lib/ssh-manager");
+    await sshManager.destroy();
+  } catch (err) {
+    console.warn("[shutdown] ssh pool close failed:", err);
+  }
+
+  clearTimeout(deadline);
+  console.log("Shutdown complete.");
+  process.exit(0);
+}
+
+process.on("SIGTERM", () => void shutdown("SIGTERM"));
+process.on("SIGINT", () => void shutdown("SIGINT"));

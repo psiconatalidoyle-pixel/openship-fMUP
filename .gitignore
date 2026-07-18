@@ -1,0 +1,51 @@
+# Dependencies
+node_modules/
+.pnpm-store/
+
+# Build outputs
+dist/
+.next/
+.next-saas/
+.turbo/
+out/
+# Self-hosted server release bundle (apps/api/scripts/build-release.ts)
+apps/api/release-dist/
+# Desktop staged payload (apps/desktop/build/stage.ts)
+apps/desktop/resources/
+# bun build --compile scratch/leftover binaries
+*.bun-build
+
+# Environment
+.env
+.env.local
+.env.*.local
+.env.saas
+
+# Dev-only generated secrets (per-machine, not for prod)
+.dev-secrets.json
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Testing
+coverage/
+
+# Database (PGlite local data)
+.openship/
+data/
+*.pglite
+
+# Logs
+*.log
+npm-debug.log*
+pnpm-debug.log*
+.react-router
+.wrangler
+next-env.d.ts

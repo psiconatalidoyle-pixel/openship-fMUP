@@ -1,0 +1,19 @@
+{
+  "title": "Documentation",
+  "root": true,
+  "pages": [
+    "index",
+    "quickstart",
+    "---Getting Started---",
+    "installation",
+    "first-deployment",
+    "---Platform---",
+    "architecture",
+    "compose-services",
+    "security",
+    "---Reference---",
+    "cli",
+    "api",
+    "mcp"
+  ]
+}
